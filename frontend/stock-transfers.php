@@ -388,18 +388,29 @@ try {
 // Paramètres de filtrage pour l'historique des transferts
 $filter_shop = isset($_GET['filter_shop']) ? intval($_GET['filter_shop']) : (($_SESSION['user_role'] === 'admin') ? 0 : intval($_SESSION['active_shop_id']));
 $filter_status = trim($_GET['filter_status'] ?? '');
+$filter_direction = trim($_GET['filter_direction'] ?? '');
 $search_term = trim($_GET['search_term'] ?? '');
 $per_page = isset($_GET['per_page']) ? max(10, min(200, intval($_GET['per_page']))) : 30;
 
 $where_trans = "WHERE 1=1";
 $params_trans = [];
 
-if ($_SESSION['user_role'] !== 'admin') {
-    $where_trans .= " AND (t.from_shop_id = :sid OR t.to_shop_id = :sid)";
-    $params_trans[':sid'] = $_SESSION['active_shop_id'];
-} elseif ($filter_shop > 0) {
-    $where_trans .= " AND (t.from_shop_id = :filter_sid OR t.to_shop_id = :filter_sid)";
-    $params_trans[':filter_sid'] = $filter_shop;
+$target_shop_id = ($_SESSION['user_role'] !== 'admin') ? intval($_SESSION['active_shop_id']) : $filter_shop;
+if ($target_shop_id > 0) {
+    if ($filter_direction === 'in') {
+        $where_trans .= " AND t.to_shop_id = :sid";
+    } elseif ($filter_direction === 'out') {
+        $where_trans .= " AND t.from_shop_id = :sid";
+    } else {
+        $where_trans .= " AND (t.from_shop_id = :sid OR t.to_shop_id = :sid)";
+    }
+    $params_trans[':sid'] = $target_shop_id;
+} elseif ($filter_direction === 'in' && $active_shop_id > 0) {
+    $where_trans .= " AND t.to_shop_id = :dir_sid";
+    $params_trans[':dir_sid'] = $active_shop_id;
+} elseif ($filter_direction === 'out' && $active_shop_id > 0) {
+    $where_trans .= " AND t.from_shop_id = :dir_sid";
+    $params_trans[':dir_sid'] = $active_shop_id;
 }
 
 if (!empty($filter_status)) {
@@ -439,6 +450,7 @@ try {
             MIN(t.created_at) as created_at,
             MAX(t.notes) as notes,
             MAX(t.status) as status,
+            MAX(t.received_at) as received_at,
             MAX(t.is_read) as is_read_status,
             MAX(fs.name) as from_shop_name,
             MAX(ts.name) as to_shop_name,
@@ -653,17 +665,26 @@ $active_tab = $_GET['tab'] ?? 'history';
                 </select>
             </div>
 
-            <div class="col-12 col-sm-6 col-md-3">
+            <div class="col-12 col-sm-6 col-md-2">
+                <label class="form-label small fw-bold text-secondary mb-1">Direction</label>
+                <select name="filter_direction" class="form-select form-select-sm form-control-custom" onchange="this.form.submit()">
+                    <option value="" <?= $filter_direction === '' ? 'selected' : '' ?>>🔄 Tous</option>
+                    <option value="in" <?= $filter_direction === 'in' ? 'selected' : '' ?>>📥 Reçus (Entrants)</option>
+                    <option value="out" <?= $filter_direction === 'out' ? 'selected' : '' ?>>📤 Envoyés (Sortants)</option>
+                </select>
+            </div>
+
+            <div class="col-12 col-sm-6 col-md-2">
                 <label class="form-label small fw-bold text-secondary mb-1">Statut du Transfert</label>
                 <select name="filter_status" class="form-select form-select-sm form-control-custom" onchange="this.form.submit()">
                     <option value="" <?= $filter_status === '' ? 'selected' : '' ?>>Tous les statuts</option>
-                    <option value="PENDING" <?= $filter_status === 'PENDING' ? 'selected' : '' ?>>🟡 En transit (En attente)</option>
+                    <option value="PENDING" <?= $filter_status === 'PENDING' ? 'selected' : '' ?>>🟡 En transit</option>
                     <option value="RECEIVED" <?= $filter_status === 'RECEIVED' ? 'selected' : '' ?>>🟢 Reçus (Validés)</option>
                     <option value="CANCELLED" <?= $filter_status === 'CANCELLED' ? 'selected' : '' ?>>🔴 Annulés</option>
                 </select>
             </div>
 
-            <div class="col-12 col-sm-8 col-md-4">
+            <div class="col-12 col-sm-8 col-md-3">
                 <label class="form-label small fw-bold text-secondary mb-1">Recherche</label>
                 <input type="text" name="search_term" class="form-control form-control-sm form-control-custom" placeholder="Code (ex: TR-00045), Article, Opérateur..." value="<?= htmlspecialchars($search_term) ?>">
             </div>
@@ -749,6 +770,9 @@ $active_tab = $_GET['tab'] ?? 'history';
                                         </span>
                                         <?php if (!empty($tr['receiver_name'])): ?>
                                             <div class="small text-muted mt-1" style="font-size: 0.73rem;"><i class="fa-solid fa-user-check me-1"></i><?= htmlspecialchars($tr['receiver_name']) ?></div>
+                                        <?php endif; ?>
+                                        <?php if (!empty($tr['received_at'])): ?>
+                                            <div class="small text-success mt-0.5" style="font-size: 0.72rem;"><i class="fa-regular fa-calendar-check me-1"></i><?= date('d/m/Y H:i', strtotime($tr['received_at'])) ?></div>
                                         <?php endif; ?>
                                     <?php elseif ($tr['status'] === 'CANCELLED'): ?>
                                         <span class="badge bg-danger-subtle text-danger border border-danger-subtle px-2.5 py-1.5 fw-bold">

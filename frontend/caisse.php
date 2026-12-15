@@ -355,6 +355,37 @@ if ($user_role === 'admin') {
     }
 }
 
+// Transferts de stock entrants (en attente + derniers reçus) pour la boutique active
+$shop_incoming_transfers = [];
+$shop_pending_transfers_cnt = 0;
+if (!empty($active_shop_id)) {
+    try {
+        $stmt_in = $pdo->prepare("
+            SELECT
+                COALESCE(t.transfer_code, CONCAT('TR-', LPAD(t.id, 5, '0'))) AS group_code,
+                MAX(t.status) AS status,
+                MAX(fs.name) AS from_shop_name,
+                SUM(t.quantity) AS total_units,
+                GROUP_CONCAT(CONCAT(p.name, ' (x', t.quantity, ')') SEPARATOR ', ') AS items_summary,
+                MAX(COALESCE(t.received_at, t.created_at)) AS event_date,
+                MAX(rcv.name) AS receiver_name
+            FROM stock_transfers t
+            JOIN products p ON t.product_id = p.id
+            JOIN shops fs ON t.from_shop_id = fs.id
+            LEFT JOIN users rcv ON t.received_by = rcv.id
+            WHERE t.to_shop_id = ? AND t.status IN ('PENDING', 'RECEIVED')
+            GROUP BY COALESCE(t.transfer_code, CONCAT('TR-', LPAD(t.id, 5, '0')))
+            ORDER BY FIELD(MAX(t.status), 'PENDING', 'RECEIVED'), MAX(COALESCE(t.received_at, t.created_at)) DESC
+            LIMIT 5
+        ");
+        $stmt_in->execute([intval($active_shop_id)]);
+        $shop_incoming_transfers = $stmt_in->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($shop_incoming_transfers as $it) {
+            if ($it['status'] === 'PENDING') $shop_pending_transfers_cnt++;
+        }
+    } catch (Exception $e_tr) {}
+}
+
 // Pagination Caisse
 $per_page = isset($_GET['per_page']) ? max(10, min(200, intval($_GET['per_page']))) : 40;
 
@@ -586,6 +617,64 @@ $transactions = $history_stmt->fetchAll();
                     </div>
                 </div>
             <?php endforeach; ?>
+        </div>
+    </div>
+<?php endif; ?>
+
+<?php if (!empty($active_shop_id) && !empty($shop_incoming_transfers)): ?>
+    <div class="card border-0 shadow-sm mb-4 no-print" style="border-radius: 16px;">
+        <div class="card-body p-3 p-md-4">
+            <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+                <h6 class="fw-bold mb-0 text-slate-800">
+                    <i class="fa-solid fa-truck-ramp-box text-success me-2"></i>Stock transféré à votre boutique
+                    <?php if ($shop_pending_transfers_cnt > 0): ?>
+                        <span class="badge bg-warning text-dark ms-1"><?= $shop_pending_transfers_cnt ?> en attente</span>
+                    <?php endif; ?>
+                </h6>
+                <a href="stock-transfers.php?tab=history&filter_direction=in" class="btn btn-sm btn-outline-primary fw-bold" style="border-radius: 8px;">
+                    <i class="fa-solid fa-clock-rotate-left me-1"></i>Voir tout l'historique reçu
+                </a>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-sm align-middle mb-0">
+                    <thead class="table-light">
+                        <tr>
+                            <th>Réf</th>
+                            <th>Provenance</th>
+                            <th>Articles</th>
+                            <th class="text-center">Qté</th>
+                            <th>Statut &amp; Réception</th>
+                            <th class="text-end">Action</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <?php foreach ($shop_incoming_transfers as $it): ?>
+                            <tr class="<?= $it['status'] === 'PENDING' ? 'table-warning bg-opacity-25' : '' ?>">
+                                <td><span class="badge bg-primary bg-opacity-10 text-primary fw-bold"><?= htmlspecialchars($it['group_code']) ?></span></td>
+                                <td class="small fw-semibold"><?= htmlspecialchars($it['from_shop_name']) ?></td>
+                                <td class="small text-secondary"><?= htmlspecialchars($it['items_summary']) ?></td>
+                                <td class="text-center fw-bold"><?= intval($it['total_units']) ?></td>
+                                <td class="small">
+                                    <?php if ($it['status'] === 'PENDING'): ?>
+                                        <span class="badge bg-warning text-dark">En attente de réception</span>
+                                    <?php else: ?>
+                                        <span class="badge bg-success-subtle text-success border border-success-subtle">Reçu</span>
+                                        <span class="text-muted ms-1"><?= date('d/m/Y H:i', strtotime($it['event_date'])) ?></span>
+                                        <?php if (!empty($it['receiver_name'])): ?>
+                                            <span class="text-muted">(<?= htmlspecialchars($it['receiver_name']) ?>)</span>
+                                        <?php endif; ?>
+                                    <?php endif; ?>
+                                </td>
+                                <td class="text-end">
+                                    <a href="stock-transfers.php?tab=history&filter_direction=in<?= $it['status'] === 'PENDING' ? '&filter_status=PENDING' : '' ?>" class="btn btn-sm <?= $it['status'] === 'PENDING' ? 'btn-warning fw-bold' : 'btn-outline-secondary' ?>" style="border-radius: 6px;">
+                                        <?= $it['status'] === 'PENDING' ? 'Réceptionner' : 'Détails' ?>
+                                    </a>
+                                </td>
+                            </tr>
+                        <?php endforeach; ?>
+                    </tbody>
+                </table>
+            </div>
         </div>
     </div>
 <?php endif; ?>
