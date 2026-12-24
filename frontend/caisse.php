@@ -248,11 +248,6 @@ try {
             }
         }
     }
-                if ($pdo->inTransaction()) $pdo->rollBack();
-                $error_msg = "Erreur de validation : " . $e->getMessage();
-            }
-        }
-    }
 
     // 5. Arrêté / Clôture physique de caisse (Ajustement et calage sur les billets réels)
     if (isset($_POST['adjust_drawer'])) {
