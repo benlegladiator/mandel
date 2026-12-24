@@ -167,30 +167,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     } catch (Exception $ex) {}
                     $transfer_code = 'TR-' . sprintf("%05d", $next_num);
 
-                    $is_admin_transfer = ($_SESSION['user_role'] === 'admin');
-                    $transfer_status = $is_admin_transfer ? 'RECEIVED' : 'PENDING';
-                    $received_by_val = $is_admin_transfer ? $_SESSION['user_id'] : null;
+                    // Tout transfert depuis le dépôt part en PENDING pour notifier la caissière et attendre la validation du récepteur
+                    $transfer_status = 'PENDING';
+                    $received_by_val = null;
 
                     // 1. Enregistrer dans stock_transfers
                     $stmt_transfer = $pdo->prepare("
                         INSERT INTO stock_transfers (transfer_code, from_shop_id, to_shop_id, product_id, quantity, user_id, is_read, status, received_by, received_at) 
-                        VALUES (?, ?, ?, ?, ?, ?, " . ($is_admin_transfer ? "1" : "0") . ", ?, ?, " . ($is_admin_transfer ? "NOW()" : "NULL") . ")
+                        VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, NULL)
                     ");
                     $stmt_transfer->execute([$transfer_code, $depot_id, $to_shop_id, $p_id, $qty, $_SESSION['user_id'], $transfer_status, $received_by_val]);
                     
-                    // 2. Déduire le stock Usine immédiatement
+                    // 2. Déduire le stock Usine immédiatement (le stock boutique sera crédité à la réception)
                     $stmt_dec = $pdo->prepare("UPDATE product_stock SET quantity = quantity - ? WHERE product_id = ? AND shop_id = ?");
                     $stmt_dec->execute([$qty, $p_id, $depot_id]);
-
-                    // 3. Si Admin, créditer immédiatement le stock de destination
-                    if ($is_admin_transfer) {
-                        $stmt_add_dest = $pdo->prepare("
-                            INSERT INTO product_stock (product_id, shop_id, quantity) 
-                            VALUES (?, ?, ?)
-                            ON DUPLICATE KEY UPDATE quantity = quantity + VALUES(quantity)
-                        ");
-                        $stmt_add_dest->execute([$p_id, $to_shop_id, $qty]);
-                    }
                     
                     $pdo->commit();
                     if ($is_admin_transfer) {

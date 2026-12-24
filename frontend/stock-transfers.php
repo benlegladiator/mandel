@@ -279,26 +279,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['perform_transfer'])) 
                 WHERE product_id = ? AND shop_id = ?
             ");
 
-            $is_admin_transfer = ($_SESSION['user_role'] === 'admin');
-            $transfer_status = $is_admin_transfer ? 'RECEIVED' : 'PENDING';
-            $received_by_val = $is_admin_transfer ? $_SESSION['user_id'] : null;
-
-            // Préparer l'ajout immédiat au stock de destination si Admin
-            $stmt_add_dest_stock = $pdo->prepare("
-                INSERT INTO product_stock (product_id, shop_id, quantity) 
-                VALUES (?, ?, ?)
-                ON DUPLICATE KEY UPDATE quantity = quantity + VALUES(quantity)
-            ");
+            // Tout transfert (même initié par l'Admin) part en PENDING pour notifier la caissière et attendre la validation du récepteur
+            $transfer_status = 'PENDING';
+            $received_by_val = null;
 
             if ($has_transfer_code) {
                 $stmt_log = $pdo->prepare("
                     INSERT INTO stock_transfers (transfer_code, product_id, from_shop_id, to_shop_id, quantity, notes, user_id, is_read, status, received_by, received_at) 
-                    VALUES (?, ?, ?, ?, ?, ?, ?, " . ($is_admin_transfer ? "1" : "0") . ", ?, ?, " . ($is_admin_transfer ? "NOW()" : "NULL") . ")
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL)
                 ");
             } else {
                 $stmt_log = $pdo->prepare("
                     INSERT INTO stock_transfers (product_id, from_shop_id, to_shop_id, quantity, notes, user_id, is_read, status, received_by, received_at) 
-                    VALUES (?, ?, ?, ?, ?, ?, " . ($is_admin_transfer ? "1" : "0") . ", ?, ?, " . ($is_admin_transfer ? "NOW()" : "NULL") . ")
+                    VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, NULL)
                 ");
             }
 
@@ -326,12 +319,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['perform_transfer'])) 
                 // 2. Déduire le stock source immédiatement
                 $stmt_deduct->execute([$qty, $p_id, $from_shop_id]);
 
-                // 3. Si Admin, créditer immédiatement le stock récepteur
-                if ($is_admin_transfer) {
-                    $stmt_add_dest_stock->execute([$p_id, $to_shop_id, $qty]);
-                }
-
-                // 4. Enregistrer dans stock_transfers
+                // 3. Enregistrer dans stock_transfers (crédité à destination uniquement après validation du récepteur)
                 if ($has_transfer_code) {
                     $stmt_log->execute([$transfer_code, $p_id, $from_shop_id, $to_shop_id, $qty, $notes, $_SESSION['user_id'], $transfer_status, $received_by_val]);
                 } else {
@@ -346,11 +334,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['perform_transfer'])) 
             }
 
             $pdo->commit();
-            if ($is_admin_transfer) {
-                $message = "Le transfert $transfer_code comportant $items_transferred_count article(s) a été validé et crédité immédiatement dans la boutique de destination (Effectué par l'Admin).";
-            } else {
-                $message = "Le bon de transfert $transfer_code comportant $items_transferred_count article(s) a été expédié. Le stock source a été déduit et le transfert est en attente de validation par la boutique réceptrice.";
-            }
+            $message = "Le bon de transfert $transfer_code comportant $items_transferred_count article(s) a été expédié. Le stock source a été déduit et le transfert est en attente de validation par la boutique réceptrice.";
         } catch (Exception $e) {
             if ($pdo->inTransaction()) $pdo->rollBack();
             $error = "Erreur lors du transfert : " . $e->getMessage();

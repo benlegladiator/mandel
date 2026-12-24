@@ -164,7 +164,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
 
-    // 4. Validation d'un versement par le Boss (Admin uniquement)
+// Migration auto sécurisée : autoriser le statut 'REJECTED' sur cash_transactions
+try {
+    $col_st = $pdo->query("SHOW COLUMNS FROM cash_transactions LIKE 'status'")->fetch(PDO::FETCH_ASSOC);
+    if ($col_st && strpos($col_st['Type'], 'REJECTED') === false) {
+        $pdo->exec("ALTER TABLE cash_transactions MODIFY COLUMN status ENUM('PENDING','VALIDATED','REJECTED') NOT NULL DEFAULT 'VALIDATED'");
+    }
+} catch (Exception $e_mig) {}
+
+// 4. Validation d'un versement par le Boss (Admin uniquement)
     if (isset($_POST['validate_transfer']) && $user_role === 'admin') {
         $transaction_id = intval($_POST['validate_transaction_id']);
         if ($transaction_id > 0) {
@@ -178,6 +186,68 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $pdo->commit();
                 $success_msg = "Le versement de caisse a été validé et encaissé avec succès.";
             } catch (Exception $e) {
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                $error_msg = "Erreur lors de la validation : " . $e->getMessage();
+            }
+        }
+    }
+
+    // 4b. Refus d'un versement par le Boss avec motif + restitution caisse boutique (Admin uniquement)
+    if (isset($_POST['reject_transfer']) && $user_role === 'admin') {
+        $transaction_id = intval($_POST['reject_transaction_id'] ?? 0);
+        $reject_reason  = trim($_POST['reject_reason'] ?? '');
+        if ($transaction_id <= 0) {
+            $error_msg = "Versement introuvable.";
+        } elseif (empty($reject_reason)) {
+            $error_msg = "Veuillez saisir un motif de refus pour le versement.";
+        } else {
+            try {
+                $pdo->beginTransaction();
+
+                $stmt_in = $pdo->prepare("SELECT * FROM cash_transactions WHERE id = ? AND shop_id IS NULL AND type = 'IN' AND reference_type = 'TRANSFER' AND status = 'PENDING' FOR UPDATE");
+                $stmt_in->execute([$transaction_id]);
+                $tr_in = $stmt_in->fetch(PDO::FETCH_ASSOC);
+                if (!$tr_in) {
+                    throw new Exception("Ce versement a déjà été traité ou est introuvable.");
+                }
+
+                $ref_id = intval($tr_in['reference_id'] ?? 0);
+                $vers_code = 'VERS-' . sprintf("%05d", $ref_id ?: $tr_in['id']);
+
+                // Marquer la ligne Boss comme REJECTED avec le motif
+                $pdo->prepare("UPDATE cash_transactions SET status = 'REJECTED', description = CONCAT(description, ?) WHERE id = ?")
+                    ->execute([" [REFUSÉ : " . mb_substr($reject_reason, 0, 120) . "]", $transaction_id]);
+
+                // Restituer la somme dans la caisse de la boutique d'origine
+                if ($ref_id > 0) {
+                    $stmt_out = $pdo->prepare("SELECT * FROM cash_transactions WHERE id = ? AND shop_id IS NOT NULL");
+                    $stmt_out->execute([$ref_id]);
+                    $tr_out = $stmt_out->fetch(PDO::FETCH_ASSOC);
+                    if ($tr_out) {
+                        $pdo->prepare("UPDATE cash_transactions SET status = 'REJECTED', description = CONCAT(description, ?) WHERE id = ?")
+                            ->execute([" [REFUSÉ : " . mb_substr($reject_reason, 0, 100) . "]", $tr_out['id']]);
+
+                        $pdo->prepare("
+                            INSERT INTO cash_transactions (shop_id, user_id, type, amount, description, reference_id, reference_type, status)
+                            VALUES (?, ?, 'IN', ?, ?, ?, 'TRANSFER_REFUND', 'VALIDATED')
+                        ")->execute([
+                            $tr_out['shop_id'],
+                            $user_id,
+                            $tr_out['amount'],
+                            "Restitution $vers_code refusé : " . mb_substr($reject_reason, 0, 140),
+                            $tr_out['id']
+                        ]);
+                    }
+                }
+
+                $pdo->commit();
+                $success_msg = "Le versement $vers_code a été refusé (motif : « " . htmlspecialchars($reject_reason) . " ») et le montant a été restitué à la caisse de la boutique.";
+            } catch (Exception $e) {
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                $error_msg = "Erreur lors du refus : " . $e->getMessage();
+            }
+        }
+    }
                 if ($pdo->inTransaction()) $pdo->rollBack();
                 $error_msg = "Erreur de validation : " . $e->getMessage();
             }
@@ -317,7 +387,7 @@ foreach ($shops as $sh) {
 $boss_in = floatval($pdo->query("SELECT COALESCE(SUM(amount), 0) FROM cash_transactions WHERE shop_id IS NULL AND type = 'IN' AND status = 'VALIDATED'")->fetchColumn() ?: 0);
 $boss_out = floatval($pdo->query("SELECT COALESCE(SUM(amount), 0) FROM cash_transactions WHERE shop_id IS NULL AND type = 'OUT' AND reference_type != 'PURCHASE' AND status = 'VALIDATED'")->fetchColumn() ?: 0);
 $boss_purchases = floatval($pdo->query("SELECT COALESCE(SUM(amount), 0) FROM cash_transactions WHERE shop_id IS NULL AND type = 'OUT' AND reference_type = 'PURCHASE' AND status = 'VALIDATED'")->fetchColumn() ?: 0);
-$boss_balance = $boss_in - $boss_out;
+$boss_balance = $boss_in - $boss_out - $boss_purchases;
 
 // Dépenses et Versements en attente (Admin uniquement)
 $pending_expenses = [];
@@ -608,10 +678,17 @@ $transactions = $history_stmt->fetchAll();
                         <strong>Déclaré par :</strong> <?= htmlspecialchars($pv['user_name']) ?><br>
                         <strong>Date :</strong> <?= date('d/m/Y H:i', strtotime($pv['created_at'])) ?><br>
                         <strong>Description :</strong> <?= htmlspecialchars($pv['description'] ?: '-') ?></p>
-                        <form action="caisse.php" method="POST" class="mt-auto d-grid" onsubmit="return confirm('Confirmer la réception physique de cette somme et l\'encaisser dans votre coffre ?');">
+                        <form action="caisse.php" method="POST" class="mt-auto d-grid mb-2" onsubmit="return confirm('Confirmer la réception physique de cette somme et l\'encaisser dans votre coffre ?');">
                             <input type="hidden" name="validate_transaction_id" value="<?= $pv['id'] ?>">
                             <button type="submit" name="validate_transfer" class="btn btn-info text-white btn-sm fw-bold px-3" style="border-radius: 8px;">
                                 <i class="fa-solid fa-check me-1"></i>Confirmer l'encaissement
+                            </button>
+                        </form>
+                        <form action="caisse.php" method="POST" class="d-flex gap-1" onsubmit="return confirm('Refuser ce versement et restituer la somme à la boutique ?');">
+                            <input type="hidden" name="reject_transaction_id" value="<?= $pv['id'] ?>">
+                            <input type="text" name="reject_reason" class="form-control form-control-sm" placeholder="Motif du refus..." required style="border-radius: 8px;">
+                            <button type="submit" name="reject_transfer" class="btn btn-outline-danger btn-sm fw-bold px-2 text-nowrap" style="border-radius: 8px;">
+                                <i class="fa-solid fa-xmark me-1"></i>Refuser
                             </button>
                         </form>
                     </div>
